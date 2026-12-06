@@ -261,7 +261,9 @@ jobs:
           $apks = @()
           $apks += Get-ChildItem 'out/apk' -Filter '*.apk' -File -ErrorAction SilentlyContinue
           $apks += Get-ChildItem 'manager/build/outputs/apk/release' -Filter '*.apk' -File -ErrorAction SilentlyContinue
-          $apks = @($apks | Sort-Object FullName -Unique)
+          # assembleRelease 会把同一个 APK 同时留在 manager/build 和 out/apk 下，
+          # 按文件名去重，否则会产出 release-1、release-2 两份相同的资产。
+          $apks = @($apks | Sort-Object FullName | Group-Object BaseName | ForEach-Object { $_.Group[0] })
 
           if ($apks.Count -eq 0) { throw '构建成功但没找到任何 APK' }
 
@@ -379,12 +381,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "上传资产失败（exit $LASTEXITCODE）" }
 
             # 清掉上一次运行留下的、本次不再产出的旧资产（比如改名前的 APK）
+            # 资产名可能以 "-" 开头，走不了 gh 的位置参数，统一按资源 ID 删除。
             $desired = @('${{ steps.collect.outputs.names }}'.Split(',') | ForEach-Object { $_.Trim() })
-            $existing = & gh release view $tag --json assets --jq '.assets[].name'
-            foreach ($name in $existing) {
+            $stale = & gh api "repos/${{ github.repository }}/releases/tags/$tag" --jq '.assets[] | "\(.id)`t\(.name)"'
+            foreach ($row in $stale) {
+              if (-not $row) { continue }
+              $parts = $row -split "`t", 2
+              $id = $parts[0]
+              $name = if ($parts.Count -gt 1) { $parts[1] } else { '' }
               if ($name -and ($desired -notcontains $name)) {
-                Write-Output "删除过期资产 $name"
-                & gh release delete-asset $tag $name --yes
+                Write-Output "删除过期资产 $name (id=$id)"
+                & gh api -X DELETE "repos/${{ github.repository }}/releases/assets/$id"
               }
             }
           }
