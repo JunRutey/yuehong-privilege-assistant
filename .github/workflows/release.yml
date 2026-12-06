@@ -274,9 +274,8 @@ jobs:
           $published = @()
           foreach ($apk in $apks) {
             $index++
-            $variant = if ($apk.FullName -match '[\\/]release[\\/]') { 'release' } else { 'release' }
             $suffix = if ($apks.Count -gt 1) { "-$index" } else { '' }
-            $name = "yuehong-$tagName-$variant$suffix.apk"
+            $name = "yuehong-$tagName-release$suffix.apk"
             Copy-Item $apk.FullName -Destination (Join-Path $dest $name) -Force
             $published += $name
             Write-Output ("APK: {0} -> {1} ({2:N1} MB)" -f $apk.Name, $name, ($apk.Length / 1MB))
@@ -379,6 +378,10 @@ jobs:
             Write-Output "发行 $tag 已存在，覆盖上传资产"
             & gh release upload $tag @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "上传资产失败（exit $LASTEXITCODE）" }
+
+            # 重跑时发行说明也要跟着这次构建更新
+            & gh release edit $tag --notes-file 'release-notes.md'
+            if ($LASTEXITCODE -ne 0) { Write-Output '更新发行说明失败，保留原有说明' }
 
             # 清掉上一次运行留下的、本次不再产出的旧资产（比如改名前的 APK）
             # 资产名可能以 "-" 开头，走不了 gh 的位置参数，统一按资源 ID 删除。
