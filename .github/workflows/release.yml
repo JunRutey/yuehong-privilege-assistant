@@ -265,22 +265,37 @@ jobs:
 
           if ($apks.Count -eq 0) { throw '构建成功但没找到任何 APK' }
 
+          # 工程里的输出名是「月虹提权助手-1.7.2-release.apk」，中文在 Release
+          # 资产名里会被剥掉，只剩 "-v1.7.2-release.apk"，所以这里统一改成 ASCII 名。
+          $tagName = '${{ steps.version.outputs.tag }}'.TrimStart('v')
+          $index = 0
+          $published = @()
           foreach ($apk in $apks) {
-            Copy-Item $apk.FullName -Destination $dest -Force
-            Write-Output ("APK: {0} ({1:N1} MB)" -f $apk.Name, ($apk.Length / 1MB))
+            $index++
+            $variant = if ($apk.FullName -match '[\\/]release[\\/]') { 'release' } else { 'release' }
+            $suffix = if ($apks.Count -gt 1) { "-$index" } else { '' }
+            $name = "yuehong-$tagName-$variant$suffix.apk"
+            Copy-Item $apk.FullName -Destination (Join-Path $dest $name) -Force
+            $published += $name
+            Write-Output ("APK: {0} -> {1} ({2:N1} MB)" -f $apk.Name, $name, ($apk.Length / 1MB))
           }
 
           $mapping = Get-ChildItem 'out/mapping' -Filter 'mapping-*.txt' -File -ErrorAction SilentlyContinue |
             Select-Object -First 1
-          if ($mapping) { Copy-Item $mapping.FullName -Destination $dest -Force }
+          if ($mapping) {
+            Copy-Item $mapping.FullName -Destination (Join-Path $dest "yuehong-$tagName-mapping.txt") -Force
+            $published += "yuehong-$tagName-mapping.txt"
+          }
 
           # 附上 SHA-256，方便下发后自行校验
           Get-ChildItem $dest -File | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($_.Name)"
           } | Set-Content -Path (Join-Path $dest 'SHA256SUMS.txt') -Encoding utf8
+          $published += 'SHA256SUMS.txt'
 
           "path=$dest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "names=$($published -join ',')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: 校验 APK 签名
         shell: pwsh
@@ -362,6 +377,16 @@ jobs:
             Write-Output "发行 $tag 已存在，覆盖上传资产"
             & gh release upload $tag @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "上传资产失败（exit $LASTEXITCODE）" }
+
+            # 清掉上一次运行留下的、本次不再产出的旧资产（比如改名前的 APK）
+            $desired = @('${{ steps.collect.outputs.names }}'.Split(',') | ForEach-Object { $_.Trim() })
+            $existing = & gh release view $tag --json assets --jq '.assets[].name'
+            foreach ($name in $existing) {
+              if ($name -and ($desired -notcontains $name)) {
+                Write-Output "删除过期资产 $name"
+                & gh release delete-asset $tag $name --yes
+              }
+            }
           }
           else {
             $ghArgs = @('release', 'create', $tag, '--title', $tag, '--notes-file', 'release-notes.md',
