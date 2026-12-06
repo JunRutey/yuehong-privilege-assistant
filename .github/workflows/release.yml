@@ -1,0 +1,387 @@
+name: 发行版本（构建 APK 并发布）
+
+# 触发方式
+#   1) 手动：Actions → 发行版本 → Run workflow（可指定 tag 与是否草稿）
+#   2) 打标签：git tag v1.7.3 && git push origin v1.7.3
+#
+# 签名说明
+#   配置了 secret 就使用你的正式密钥；没配置则使用 CI 自动生成的密钥，
+# 该密钥保存在 Actions 缓存中，后续构建复用同一把，签名保持稳定。
+# 要使用正式密钥，在 Settings → Secrets and variables → Actions 里添加：
+#   KEYSTORE_BASE64     keystore 文件的 base64 文本
+#   KEYSTORE_PASSWORD   密钥库口令
+#   KEY_ALIAS           密钥别名
+#   KEY_PASSWORD        密钥口令
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发行标签（留空则用 build.gradle 里的 yuehongVersionName）'
+        required: false
+        type: string
+      draft:
+        description: '创建为草稿发行'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NDK_VERSION: '29.0.13113456'
+
+jobs:
+  release:
+    name: 构建并发布
+    # 工程里的原生构建脚本写死了 clang++.exe / llvm-strip.exe / .cmd 包装器，
+    # 只有在 Windows 上才跑得通，所以固定 windows 运行器。
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+        with:
+          # GhostLock 用 git rev-list --count HEAD 当 versionCode，浅克隆会算错
+          fetch-depth: 0
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: 安装 Android SDK 组件
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = $env:ANDROID_HOME
+          if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+          if (-not $sdk -or -not (Test-Path $sdk)) {
+            throw '找不到 Android SDK（ANDROID_HOME / ANDROID_SDK_ROOT）'
+          }
+          Write-Output "SDK=$sdk"
+
+          $sdkManager = Join-Path $sdk 'cmdline-tools\latest\bin\sdkmanager.bat'
+          if (-not (Test-Path $sdkManager)) {
+            $found = Get-ChildItem (Join-Path $sdk 'cmdline-tools') -Recurse -Filter 'sdkmanager.bat' -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($found) { $sdkManager = $found.FullName }
+          }
+          if (-not (Test-Path $sdkManager)) { throw '找不到 sdkmanager.bat' }
+          Write-Output "sdkmanager=$sdkManager"
+
+          # 新版 SDK 组件需要重新接受许可，否则安装会被直接拒掉
+          $yes = ("y`r`n" * 50)
+          $yes | & $sdkManager --licenses 2>&1 | Out-Null
+
+          $packages = @(
+            'platform-tools',
+            # Google 不再提供平台名就叫 android-37 的包，37 只有 .0/.1/.2 三档
+            'platforms;android-37.0',
+            'build-tools;36.0.0',
+            "ndk;$env:NDK_VERSION",
+            'cmake;3.22.1'
+          )
+          foreach ($pkg in $packages) {
+            Write-Output "::group::sdkmanager --install $pkg"
+            $yes | & $sdkManager --install $pkg 2>&1 | Out-String | Write-Output
+            Write-Output "::endgroup::"
+          }
+
+          Write-Output 'platforms:'
+          Get-ChildItem (Join-Path $sdk 'platforms') -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Write-Output 'build-tools:'
+          Get-ChildItem (Join-Path $sdk 'build-tools') -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+          Write-Output 'ndk:'
+          Get-ChildItem (Join-Path $sdk 'ndk') -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+
+          if (-not (Test-Path (Join-Path $sdk "ndk\$env:NDK_VERSION"))) {
+            throw "NDK $env:NDK_VERSION 没有装上"
+          }
+
+          # AGP 按 compileSdk 37 去找 platforms\android-37，而这个目录名不存在，
+          # 这里把已安装的 37.x 复制一份补齐，避免 SDK 定位失败。
+          $platform37 = Join-Path $sdk 'platforms\android-37'
+          if (-not (Test-Path $platform37)) {
+            $source = Get-ChildItem (Join-Path $sdk 'platforms') -Directory -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^android-37(\.[0-9]+)?$' } |
+              Sort-Object Name -Descending | Select-Object -First 1
+            if ($source) {
+              Write-Output "把 $($source.Name) 复制为 android-37"
+              Copy-Item $source.FullName -Destination $platform37 -Recurse -Force
+            }
+          }
+          Write-Output 'platforms:'
+          Get-ChildItem (Join-Path $sdk 'platforms') -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
+
+      - name: 安装 Rust 与 Android 目标
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup show active-toolchain
+          rustup target add aarch64-linux-android
+          rustc --version
+
+      - name: 恢复缓存（CI 自动密钥 / Gradle / Cargo）
+        uses: actions/cache@v4
+        with:
+          path: |
+            .ci-keystore
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.cargo/registry
+            third_party/ghostlock/tools/extract_rs/target
+          key: yuehong-ci-${{ runner.os }}-${{ hashFiles('**/*.gradle', '**/gradle-wrapper.properties', '**/Cargo.lock') }}
+          restore-keys: |
+            yuehong-ci-${{ runner.os }}-
+
+      - name: 计算版本号
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $text = Get-Content build.gradle -Raw
+          $versionName = [regex]::Match($text, 'yuehongVersionName\s*=\s*"([^"]+)"').Groups[1].Value
+          $versionCode = [regex]::Match($text, 'yuehongVersionCode\s*=\s*(\d+)').Groups[1].Value
+          if (-not $versionName) { throw 'build.gradle 里没有找到 yuehongVersionName' }
+
+          $tag = '${{ inputs.tag }}'
+          if (-not $tag) {
+            $tag = if ($versionName.StartsWith('v')) { $versionName } else { "v$versionName" }
+          }
+
+          Write-Output "versionName=$versionName versionCode=$versionCode tag=$tag"
+          "version_name=$versionName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version_code=$versionCode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 准备签名密钥
+        id: signing
+        shell: pwsh
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:GITHUB_WORKSPACE '.ci-keystore'
+          $store = Join-Path $dir 'release.jks'
+          $props = Join-Path $dir 'keystore.properties'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+          if ($env:KEYSTORE_BASE64 -and $env:KEYSTORE_PASSWORD -and $env:KEY_ALIAS -and $env:KEY_PASSWORD) {
+            Write-Output '使用仓库 secret 里的正式签名密钥'
+            [IO.File]::WriteAllBytes(
+              $store,
+              [Convert]::FromBase64String(($env:KEYSTORE_BASE64 -replace '\s', ''))
+            )
+            @(
+              'storeFile=.ci-keystore/release.jks',
+              "storePassword=$env:KEYSTORE_PASSWORD",
+              "keyAlias=$env:KEY_ALIAS",
+              "keyPassword=$env:KEY_PASSWORD"
+            ) | Set-Content -Path $props -Encoding utf8
+            "mode=secret" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          elseif ((Test-Path $store) -and (Test-Path $props)) {
+            Write-Output '复用缓存里的 CI 自动密钥'
+            "mode=auto-cached" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+          else {
+            Write-Output '没有签名 secret，生成本次使用的 CI 自动密钥'
+            $alphabet = [char[]]((48..57) + (65..90) + (97..122))
+            $password = -join (1..32 | ForEach-Object { $alphabet | Get-Random })
+            & keytool -genkeypair -v `
+              -keystore $store `
+              -alias yuehong-ci `
+              -keyalg RSA -keysize 4096 -validity 10000 `
+              -storepass $password -keypass $password `
+              -dname 'CN=Yuehong CI, OU=CI, O=Yuehong, L=NA, ST=NA, C=CN'
+            if ($LASTEXITCODE -ne 0) { throw "keytool 生成密钥失败（exit $LASTEXITCODE）" }
+            @(
+              'storeFile=.ci-keystore/release.jks',
+              "storePassword=$password",
+              'keyAlias=yuehong-ci',
+              "keyPassword=$password"
+            ) | Set-Content -Path $props -Encoding utf8
+            "mode=auto-new" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+          Copy-Item $props -Destination 'keystore.properties' -Force
+          Get-Content 'keystore.properties' | Where-Object { $_ -notmatch 'Password' } | Write-Output
+
+      - name: 构建 Release APK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ndk = Join-Path $env:ANDROID_HOME "ndk\$env:NDK_VERSION"
+          if (-not (Test-Path $ndk)) { throw "找不到 NDK: $ndk" }
+          $env:ANDROID_NDK_HOME = $ndk
+          $env:ANDROID_NDK_ROOT = $ndk
+          Write-Output "ANDROID_NDK_HOME=$env:ANDROID_NDK_HOME"
+
+          # GhostLock 的 cargo 任务调用 aarch64-linux-android34-clang.cmd；
+          # 新版 NDK 不一定还带这个 .cmd 包装器，缺了就照旧行为补一个。
+          $bin = Join-Path $ndk 'toolchains\llvm\prebuilt\windows-x86_64\bin'
+          $clang = Join-Path $bin 'clang.exe'
+          if (-not (Test-Path $clang)) { throw "找不到 clang: $clang" }
+          $wrapper = Join-Path $bin 'aarch64-linux-android34-clang.cmd'
+          if (-not (Test-Path $wrapper)) {
+            Write-Output "补写 clang 包装器: $wrapper"
+            @(
+              '@echo off',
+              "`"$clang`" --target=aarch64-linux-android34 %*"
+            ) | Set-Content -Path $wrapper -Encoding ascii
+          }
+
+          $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = Join-Path $bin 'clang.exe'
+
+          .\gradlew.bat --no-daemon --stacktrace --console=plain :manager:assembleRelease
+          if ($LASTEXITCODE -ne 0) { throw "Gradle 构建失败（exit $LASTEXITCODE）" }
+
+      - name: 收集产物
+        id: collect
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = Join-Path $env:GITHUB_WORKSPACE 'release-assets'
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+          $apks = @()
+          $apks += Get-ChildItem 'out/apk' -Filter '*.apk' -File -ErrorAction SilentlyContinue
+          $apks += Get-ChildItem 'manager/build/outputs/apk/release' -Filter '*.apk' -File -ErrorAction SilentlyContinue
+          $apks = @($apks | Sort-Object FullName -Unique)
+
+          if ($apks.Count -eq 0) { throw '构建成功但没找到任何 APK' }
+
+          foreach ($apk in $apks) {
+            Copy-Item $apk.FullName -Destination $dest -Force
+            Write-Output ("APK: {0} ({1:N1} MB)" -f $apk.Name, ($apk.Length / 1MB))
+          }
+
+          $mapping = Get-ChildItem 'out/mapping' -Filter 'mapping-*.txt' -File -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if ($mapping) { Copy-Item $mapping.FullName -Destination $dest -Force }
+
+          # 附上 SHA-256，方便下发后自行校验
+          Get-ChildItem $dest -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path (Join-Path $dest 'SHA256SUMS.txt') -Encoding utf8
+
+          "path=$dest" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 校验 APK 签名
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $apk = Get-ChildItem 'release-assets' -Filter '*.apk' -File | Select-Object -First 1
+          $apksigner = Get-ChildItem (Join-Path $env:ANDROID_HOME 'build-tools') -Recurse -Filter 'apksigner.bat' -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($apk -and $apksigner) {
+            & $apksigner.FullName verify --verbose $apk.FullName 2>&1 | Write-Output
+            if ($LASTEXITCODE -ne 0) { throw 'APK 签名校验未通过' }
+          }
+          else {
+            Write-Output '跳过签名校验（缺少 apksigner）'
+          }
+
+      - name: 生成发行说明
+        shell: pwsh
+        env:
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $versionName = '${{ steps.version.outputs.version_name }}'
+          $versionCode = '${{ steps.version.outputs.version_code }}'
+
+          $signingNote = switch ($env:SIGNING_MODE) {
+            'secret'      { '由仓库配置的正式签名密钥签名。' }
+            'auto-cached' { '由 CI 自动生成的密钥签名；该密钥已缓存，后续构建签名保持一致。' }
+            default       { '由 CI 自动生成的密钥签名；后续构建会复用同一把密钥。要改用正式密钥，请在仓库 secret 中配置 KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD。' }
+          }
+
+          $shaFile = Get-ChildItem 'release-assets' -Filter 'SHA256SUMS.txt' -File | Select-Object -First 1
+          $sums = if ($shaFile) { Get-Content $shaFile.FullName } else { @() }
+
+          $lines = @(
+            "月虹提权助手 $versionName（versionCode $versionCode）",
+            '',
+            '### 安装信息',
+            '',
+            '- 应用 ID：`roro.stellar.yuehong`',
+            '- 最低系统：Android 10（API 29）',
+            '- 目标系统：Android API 37',
+            '- ABI：`arm64-v8a`',
+            '',
+            '### 签名',
+            '',
+            $signingNote,
+            '',
+            '### 校验',
+            '',
+            '```',
+            ($sums -join "`n"),
+            '```',
+            '',
+            '### 警告',
+            '',
+            '本软件包含本地提权与内核模块加载组件，仅在你自有或明确获得授权的设备上使用，并提前准备恢复方式。',
+            '',
+            "构建提交：``$($env:COMMIT_SHA)``"
+          )
+          $lines -join "`n" | Set-Content -Path 'release-notes.md' -Encoding utf8
+          Get-Content 'release-notes.md' | Write-Output
+
+      - name: 发布到 GitHub Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.version.outputs.tag }}'
+          $assets = @(Get-ChildItem 'release-assets' -File | Select-Object -ExpandProperty FullName)
+
+          # 标签已有发行就补传资产，避免重跑时报「release already exists」
+          & gh release view $tag --json tagName 2>$null | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+
+          if ($exists) {
+            Write-Output "发行 $tag 已存在，覆盖上传资产"
+            & gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "上传资产失败（exit $LASTEXITCODE）" }
+          }
+          else {
+            $ghArgs = @('release', 'create', $tag, '--title', $tag, '--notes-file', 'release-notes.md',
+              '--target', '${{ github.sha }}')
+            if ('${{ inputs.draft }}' -eq 'true') { $ghArgs += '--draft' }
+            $ghArgs += $assets
+            Write-Output "创建发行 $tag"
+            & gh @ghArgs
+            if ($LASTEXITCODE -ne 0) { throw "创建发行失败（exit $LASTEXITCODE）" }
+          }
+
+          Write-Output "发行地址: ${{ github.server_url }}/${{ github.repository }}/releases/tag/$tag"
+
+      - name: 保留构建产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-${{ steps.version.outputs.tag || github.run_id }}
+          path: |
+            release-assets
+            release-notes.md
+          if-no-files-found: warn
+          retention-days: 14
